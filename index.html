@@ -1,0 +1,389 @@
+<!--
+File: StudentPortal_AppScript_and_HTML
+Contains two parts below. Paste the Apps Script code (Code.gs) into your Google Apps Script project
+and deploy as a Web App. Save the HTML block into a single file (index.html) and host via GitHub Pages / Netlify or open locally.
+
+---
+
+
+
+<!-- ===================== PART 1: Code.gs ===================== -->
+
+
+
+var SHEET_ID = '1Zl14e3y72kBd9vWlEjtYS-ClBVxagX3jBXJqGPFXKeA'; // your sheet id
+
+function ensureSheets() {
+  var ss = SpreadsheetApp.openById(SHEET_ID);
+  var students = ss.getSheetByName('Students');
+  if (!students) {
+    students = ss.insertSheet('Students');
+    students.appendRow(['timestamp','userId','firstName','lastName','fatherName','class','rollNo','address','mobile','photoUrl','hobbies','about','passwordHash']);
+  }
+  var ratings = ss.getSheetByName('Ratings');
+  if (!ratings) {
+    ratings = ss.insertSheet('Ratings');
+    ratings.appendRow(['timestamp','targetUserId','fromUserId','stars','comment']);
+  }
+}
+
+function doGet(e) {
+  return ContentService.createTextOutput(JSON.stringify({status:'ok', message:'Google Apps Script API running'})).setMimeType(ContentService.MimeType.JSON);
+}
+
+function doPost(e) {
+  try {
+    ensureSheets();
+    var payload = {};
+    if (e.postData && e.postData.contents) payload = JSON.parse(e.postData.contents);
+    var action = payload.action || (e.parameter && e.parameter.action) || '';
+    switch(action) {
+      case 'register': return registerUser(payload);
+      case 'login': return loginUser(payload);
+      case 'getProfile': return getProfile(payload);
+      case 'search': return searchUsers(payload);
+      case 'giveRating': return giveRating(payload);
+      case 'getRatings': return getRatings(payload);
+      default:
+        return jsonResponse({success:false, error:'Unknown action'});
+    }
+  } catch(err) {
+    return jsonResponse({success:false, error:err.toString()});
+  }
+}
+
+function registerUser(data) {
+  var ss = SpreadsheetApp.openById(SHEET_ID);
+  var sheet = ss.getSheetByName('Students');
+  var firstName = (data.firstName||'').trim();
+  var lastName = (data.lastName||'').trim();
+  var mobile = (data.mobile||'').trim();
+  var userId = '@' + firstName.replace(/\s+/g,'');
+  // check duplicate userId or mobile
+  var rows = sheet.getDataRange().getValues();
+  for (var i=1;i<rows.length;i++){
+    if(rows[i][1]===userId) return jsonResponse({success:false,error:'UserID already exists', field:'userId'});
+    if(rows[i][8]===mobile) return jsonResponse({success:false,error:'Mobile already registered', field:'mobile'});
+  }
+  var password = data.password || '';
+  var passHash = hashPassword(password);
+  var now = new Date();
+  sheet.appendRow([now, userId, firstName, lastName, data.fatherName||'', data.class||'', data.rollNo||'', data.address||'', mobile, data.photoUrl||'', data.hobbies||'', data.about||'', passHash]);
+  return jsonResponse({success:true, userId:userId});
+}
+
+function loginUser(data) {
+  var ss = SpreadsheetApp.openById(SHEET_ID);
+  var sheet = ss.getSheetByName('Students');
+  var rows = sheet.getDataRange().getValues();
+  var identifier = (data.identifier||'').trim(); // could be @user or mobile
+  var password = data.password||'';
+  var passHash = hashPassword(password);
+  for (var i=1;i<rows.length;i++){
+    var row = rows[i];
+    if(row[1]===identifier || row[8]===identifier){
+      if(row[12]===passHash){
+        // return profile
+        var profile = buildProfileFromRow(row);
+        return jsonResponse({success:true, profile:profile});
+      } else {
+        return jsonResponse({success:false, error:'Invalid password'});
+      }
+    }
+  }
+  return jsonResponse({success:false, error:'User not found'});
+}
+
+function getProfile(data) {
+  var ss = SpreadsheetApp.openById(SHEET_ID);
+  var sheet = ss.getSheetByName('Students');
+  var rows = sheet.getDataRange().getValues();
+  var userId = (data.userId||'').trim();
+  for (var i=1;i<rows.length;i++){
+    var row = rows[i];
+    if(row[1]===userId){
+      var profile = buildProfileFromRow(row);
+      return jsonResponse({success:true, profile:profile});
+    }
+  }
+  return jsonResponse({success:false, error:'User not found'});
+}
+
+function searchUsers(data) {
+  var q = (data.q||'').trim().toLowerCase();
+  var ss = SpreadsheetApp.openById(SHEET_ID);
+  var sheet = ss.getSheetByName('Students');
+  var rows = sheet.getDataRange().getValues();
+  var results = [];
+  for (var i=1;i<rows.length;i++){
+    var row = rows[i];
+    var userId = row[1] || '';
+    var mobile = row[8] || '';
+    if(userId.toLowerCase().indexOf(q) !== -1 || mobile.indexOf(q) !== -1){
+      results.push({userId:userId, firstName:row[2], lastName:row[3], photoUrl:row[9], hobbies:row[10], about:row[11]});
+    }
+  }
+  return jsonResponse({success:true, results:results});
+}
+
+function giveRating(data) {
+  var ss = SpreadsheetApp.openById(SHEET_ID);
+  var sheet = ss.getSheetByName('Ratings');
+  var now = new Date();
+  var target = data.targetUserId||'';
+  var fromUser = data.fromUserId||'';
+  var stars = Number(data.stars) || 0;
+  var comment = data.comment||'';
+  sheet.appendRow([now, target, fromUser, stars, comment]);
+  return jsonResponse({success:true});
+}
+
+function getRatings(data) {
+  var target = data.targetUserId||'';
+  var ss = SpreadsheetApp.openById(SHEET_ID);
+  var sheet = ss.getSheetByName('Ratings');
+  var rows = sheet.getDataRange().getValues();
+  var list = [];
+  for (var i=1;i<rows.length;i++){
+    var row = rows[i];
+    if(row[1]===target){
+      list.push({timestamp:row[0], fromUserId:row[2], stars:row[3], comment:row[4]});
+    }
+  }
+  // compute average and total
+  var total = 0, sum=0;
+  for(var j=0;j<list.length;j++){ sum += Number(list[j].stars); total++; }
+  var avg = total? (sum/total):0;
+  // latest 5
+  list.sort(function(a,b){ return new Date(b.timestamp) - new Date(a.timestamp); });
+  var latest = list.slice(0,5);
+  return jsonResponse({success:true, averageRating:avg, totalRatings:total, latestComments:latest});
+}
+
+function buildProfileFromRow(row){
+  return {
+    userId: row[1],
+    firstName: row[2],
+    lastName: row[3],
+    // fatherName: row[4], // do not expose in limited views
+    class: row[5],
+    rollNo: row[6],
+    // address: row[7], // private
+    // mobile: row[8], // private
+    photoUrl: row[9],
+    hobbies: row[10],
+    about: row[11]
+  };
+}
+
+function hashPassword(password){
+  if(!password) return '';
+  var raw = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, password);
+  return raw.map(function(byte){
+    var v = (byte < 0) ? byte + 256 : byte;
+    return ('0' + v.toString(16)).slice(-2);
+  }).join('');
+}
+
+function jsonResponse(obj){
+  var out = ContentService.createTextOutput(JSON.stringify(obj));
+  out.setMimeType(ContentService.MimeType.JSON);
+  return out;
+}
+
+
+
+<!-- ===================== PART 2: index.html ===================== -->
+
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Student Portal - No Build</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-gray-100 p-6">
+  <div class="max-w-3xl mx-auto bg-white p-6 rounded shadow">
+    <h1 class="text-2xl font-bold mb-4">Student Portal</h1>
+
+    <!-- Tabs -->
+    <div class="mb-4">
+      <button id="tab-register" class="px-3 py-1 mr-2 bg-blue-500 text-white rounded">Register</button>
+      <button id="tab-login" class="px-3 py-1 mr-2 bg-gray-200 rounded">Login</button>
+      <button id="tab-search" class="px-3 py-1 mr-2 bg-gray-200 rounded">Search</button>
+    </div>
+
+    <div id="content-area"></div>
+  </div>
+
+<script>
+const APP_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbxa-DMVpk0NoERYRBPSkitgdiTbBhfvq8tszKF6SEtiw_BfVUvxluxyJRuLIhga3rZQ0A/exec'; // replace if needed
+
+function apiCall(action, data){
+  data = data || {};
+  data.action = action;
+  return fetch(APP_SCRIPT_URL, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(data)})
+    .then(r=>r.json());
+}
+
+// Render Register
+function renderRegister(){
+  document.getElementById('content-area').innerHTML = `
+  <h2 class="text-xl font-semibold mb-2">Register</h2>
+  <form id="form-register" class="space-y-2">
+    <div><input required name="firstName" placeholder="First name" class="w-full p-2 border rounded"></div>
+    <div><input name="lastName" placeholder="Last name" class="w-full p-2 border rounded"></div>
+    <div><input name="fatherName" placeholder="Father's name" class="w-full p-2 border rounded"></div>
+    <div><input name="class" placeholder="Class" class="w-full p-2 border rounded"></div>
+    <div><input name="rollNo" placeholder="Roll No" class="w-full p-2 border rounded"></div>
+    <div><input name="address" placeholder="Home address" class="w-full p-2 border rounded"></div>
+    <div><input name="mobile" placeholder="Mobile no" class="w-full p-2 border rounded"></div>
+    <div><input name="photoUrl" placeholder="Photo URL" class="w-full p-2 border rounded"></div>
+    <div><input name="hobbies" placeholder="Hobbies" class="w-full p-2 border rounded"></div>
+    <div><textarea name="about" placeholder="About you" class="w-full p-2 border rounded"></textarea></div>
+    <div><input name="password" placeholder="Password" type="password" class="w-full p-2 border rounded"></div>
+    <div><button class="px-3 py-2 bg-green-500 text-white rounded">Register</button></div>
+  </form>
+  <div id="register-msg" class="mt-2"></div>
+  `;
+  document.getElementById('form-register').addEventListener('submit', function(e){
+    e.preventDefault();
+    var fd = new FormData(e.target);
+    var obj = {};
+    fd.forEach((v,k)=>obj[k]=v);
+    // basic password validation
+    var pw = obj.password||'';
+    if(pw.length<8 || !/[A-Z]/.test(pw) || !/\d/.test(pw) || !/[@#$]/.test(pw)){
+      document.getElementById('register-msg').innerText = 'Password must be ≥8 chars, include 1 capital, 1 number, 1 special (@,#,$)';
+      return;
+    }
+    apiCall('register', obj).then(res=>{
+      if(res.success){
+        document.getElementById('register-msg').innerText = 'Registered successfully. Your UserID: ' + res.userId;
+      } else {
+        document.getElementById('register-msg').innerText = 'Error: ' + (res.error||'Unknown');
+      }
+    }).catch(err=>document.getElementById('register-msg').innerText = err);
+  });
+}
+
+// Render Login
+function renderLogin(){
+  document.getElementById('content-area').innerHTML = `
+    <h2 class="text-xl font-semibold mb-2">Login</h2>
+    <form id="form-login" class="space-y-2">
+      <div><input name="identifier" placeholder="UserID (@Rahul) or Mobile" class="w-full p-2 border rounded"></div>
+      <div><input name="password" type="password" placeholder="Password" class="w-full p-2 border rounded"></div>
+      <div><button class="px-3 py-2 bg-blue-600 text-white rounded">Login</button></div>
+    </form>
+    <div id="login-msg" class="mt-2"></div>
+  `;
+  document.getElementById('form-login').addEventListener('submit', function(e){
+    e.preventDefault();
+    var fd = new FormData(e.target); var obj={}; fd.forEach((v,k)=>obj[k]=v);
+    apiCall('login', obj).then(res=>{
+      if(res.success){
+        sessionStorage.setItem('me', JSON.stringify(res.profile));
+        renderDashboard(res.profile);
+      } else {
+        document.getElementById('login-msg').innerText = 'Error: ' + (res.error||'Unknown');
+      }
+    });
+  });
+}
+
+function renderDashboard(profile){
+  document.getElementById('content-area').innerHTML = `
+    <h2 class="text-xl font-semibold">Dashboard</h2>
+    <div class="mt-2 p-2 border rounded">
+      <img src="${profile.photoUrl||'https://via.placeholder.com/100'}" class="w-24 h-24 rounded-full mb-2">
+      <div><strong>${profile.firstName} ${profile.lastName||''}</strong></div>
+      <div>Class: ${profile.class||''} | Roll: ${profile.rollNo||''}</div>
+      <div>Hobbies: ${profile.hobbies||''}</div>
+      <div>About: ${profile.about||''}</div>
+      <div class="mt-2"><button id="logout" class="px-2 py-1 bg-red-500 text-white rounded">Logout</button></div>
+    </div>
+    <div class="mt-4">
+      <h3 class="font-semibold">Search Students</h3>
+      <div class="flex mt-2"><input id="search-q" class="flex-1 p-2 border rounded" placeholder="Search by @user or mobile"><button id="btn-search" class="ml-2 px-3 py-2 bg-indigo-600 text-white rounded">Search</button></div>
+      <div id="search-results" class="mt-3"></div>
+    </div>
+  `;
+  document.getElementById('logout').addEventListener('click', ()=>{ sessionStorage.removeItem('me'); renderLogin(); });
+  document.getElementById('btn-search').addEventListener('click', ()=>{
+    var q = document.getElementById('search-q').value.trim();
+    apiCall('search', {q:q}).then(res=>{
+      var html = '';
+      res.results.forEach(r=>{
+        html += `<div class="p-2 border rounded mb-2 flex items-center justify-between">
+          <div><img src="${r.photoUrl||'https://via.placeholder.com/60'}" class="w-12 h-12 rounded-full inline-block mr-2"><strong>${r.firstName} ${r.lastName||''}</strong><div>${r.hobbies||''}</div></div>
+          <div><button class="view-btn px-2 py-1 bg-green-500 text-white rounded" data-user="${r.userId}">View</button></div>
+        </div>`;
+      });
+      document.getElementById('search-results').innerHTML = html || 'No results';
+      document.querySelectorAll('.view-btn').forEach(btn=>btn.addEventListener('click', function(){ viewLimitedProfile(this.dataset.user); }));
+    });
+  });
+}
+
+function viewLimitedProfile(userId){
+  apiCall('getProfile', {userId:userId}).then(res=>{
+    if(!res.success) return alert('Error: '+res.error);
+    var p = res.profile;
+    var me = JSON.parse(sessionStorage.getItem('me')||'null');
+    var html = `
+      <div class="p-3 border rounded">
+        <img src="${p.photoUrl||'https://via.placeholder.com/100'}" class="w-24 h-24 rounded-full mb-2">
+        <div class="font-semibold">${p.firstName} ${p.lastName||''}</div>
+        <div>Hobbies: ${p.hobbies||''}</div>
+        <div>About: ${p.about||''}</div>
+        <div class="mt-2"><button id="rate-user" class="px-2 py-1 bg-yellow-500 rounded">Give Rating</button></div>
+      </div>
+    `;
+    // show in modal-like area
+    var container = document.getElementById('content-area');
+    container.innerHTML = `<button id="backDash" class="mb-2 px-2 py-1 bg-gray-200 rounded">Back</button>`+html;
+    document.getElementById('backDash').addEventListener('click', ()=>{ renderDashboard(me); });
+    document.getElementById('rate-user').addEventListener('click', ()=>openRating(userId));
+  });
+}
+
+function openRating(targetUserId){
+  var me = JSON.parse(sessionStorage.getItem('me')||'null');
+  if(!me) return alert('Please login first');
+  var html = `
+    <h3 class="font-semibold mb-2">Give Rating to ${targetUserId}</h3>
+    <div class="space-y-2">
+      <div><select id="stars" class="p-2 border rounded"><option value="5">5</option><option value="4">4</option><option value="3">3</option><option value="2">2</option><option value="1">1</option></select></div>
+      <div><textarea id="comment" class="w-full p-2 border rounded" placeholder="Comment"></textarea></div>
+      <div><button id="submit-rate" class="px-3 py-2 bg-blue-600 text-white rounded">Submit</button></div>
+    </div>
+  `;
+  var container = document.getElementById('content-area');
+  container.innerHTML = `<button id="backDash" class="mb-2 px-2 py-1 bg-gray-200 rounded">Back</button>`+html;
+  document.getElementById('backDash').addEventListener('click', ()=>{ renderDashboard(me); });
+  document.getElementById('submit-rate').addEventListener('click', ()=>{
+    var stars = document.getElementById('stars').value;
+    var comment = document.getElementById('comment').value;
+    apiCall('giveRating', {targetUserId:targetUserId, fromUserId:me.userId, stars:stars, comment:comment}).then(res=>{
+      if(res.success){ alert('Thanks for rating'); renderDashboard(me); } else alert('Error');
+    });
+  });
+}
+
+// initial
+document.getElementById('tab-register').addEventListener('click', ()=>{ setActiveTab('register'); renderRegister(); });
+document.getElementById('tab-login').addEventListener('click', ()=>{ setActiveTab('login'); renderLogin(); });
+document.getElementById('tab-search').addEventListener('click', ()=>{ setActiveTab('search'); renderLogin(); });
+
+function setActiveTab(name){
+  ['tab-register','tab-login','tab-search'].forEach(id=>document.getElementById(id).className='px-3 py-1 mr-2 bg-gray-200 rounded');
+  document.getElementById('tab-'+name).className='px-3 py-1 mr-2 bg-blue-500 text-white rounded';
+}
+
+// start
+renderRegister();
+</script>
+</body>
+</html>
